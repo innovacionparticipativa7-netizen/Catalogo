@@ -175,7 +175,21 @@ async function refreshChangedProducts(ids) {
   products=[...mapa.values()].sort((a,b)=>Number(a.precio)-Number(b.precio)||String(a.desc).localeCompare(String(b.desc)));
   render();
 }
-async function refreshAfterSave(ids) {
+// Si la escucha ya entregó el estado confirmado, no pedir de nuevo el documento.
+function camposCoinciden(a,b){return a.desc===b.desc && a.precio===b.precio && a.disp===b.disp && a.distribution===b.distribution;}
+async function refreshAfterSave(cambios) {
+  if(!cambios.length)return true;
+  const faltan=()=>cambios.filter(c=>{
+    const p=products.find(x=>x.id===c.id);
+    return !ready || !p || !camposCoinciden(state(p),c.after);
+  });
+  let restantes=faltan();
+  if(restantes.length){
+    await new Promise(resolve=>setTimeout(resolve,350));
+    restantes=faltan();
+  }
+  const ids=restantes.map(c=>c.id);
+  if(!ids.length)return true;
   try { await refreshChangedProducts(ids); return true; }
   catch(error) {
     ready=false;buttons();
@@ -439,7 +453,7 @@ async function saveImport() {
     });
   });
   clearPreview();$("file").value="";
-  if(!await refreshAfterSave(changes.map(c=>c.id)))return;
+  if(!await refreshAfterSave(changes))return;
   showStatus(`${changes.length} premios guardados correctamente. La siguiente descarga incluirá estos cambios.`,"success");
 }
 async function restock(){
@@ -449,6 +463,7 @@ async function restock(){
   IPStock.validate([{ubicacion:loc,estante:shelf,cantidad:qty}]);
   const value=$('newPrice').value.trim(),price=value===''?null:number(value,'Puntos IP'),originalPrice=Number(p.precio);
   if(!confirm(`Agregar ${qty} unidades de ${p.desc} a ${loc} ${shelf}${price===null?'':' · nuevos puntos: '+price}. ¿Continuar?`))return;
+  let confirmado;
   const ref=db.collection('productos').doc(id),log=db.collection('movimientos').doc();
   await db.runTransaction(async tx=>{
     const snap=await tx.get(ref);if(!snap.exists||snap.data().eliminado===true)throw new Error('El premio ya no está activo.');
@@ -457,9 +472,10 @@ async function restock(){
     const after=state({...snap.data(),disp:IPStock.total(rows),precio:price??before.precio,distribucionStock:rows});
     tx.update(ref,{...(snap.data().distribucionStock===undefined && snap.data().ubicaciones?{ubicacionesPrevias:snap.data().ubicaciones}:{}),disp:after.disp,precio:after.precio,distribucionStock:rows,ubicaciones:inventoryFields(after),inventarioActualizadoEn:firebase.firestore.FieldValue.serverTimestamp(),inventarioActualizadoPor:admin.nombre||'Administrador'});
     tx.set(log,movement({id,before,after},'REPONER'));
+    confirmado={id,after};
   });
   $('quantity').value='';$('newPrice').value='';clearPreview();
-  if(!await refreshAfterSave([id]))return;
+  if(!await refreshAfterSave([confirmado]))return;
   showStatus('Reposición guardada en '+loc+' '+shelf+'.','success');
 }
 function addDetailSheet(zip,wb,list,serializer){
