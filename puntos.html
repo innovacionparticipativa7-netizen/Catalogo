@@ -140,9 +140,11 @@ table td button {
     id="buscador"
     class="input-premios"
     placeholder="🔍 Buscar..."
-    oninput="filtrarUsuarios()"
+    oninput="cambioDeBusqueda()" onkeydown="if(event.key==='Enter')consultarUsuariosIP()"
   >
 
+  <button onclick="consultarUsuariosIP()">Buscar</button>
+  <button onclick="consultarUsuariosIP(true)">Cargar lista completa</button>
   <div class="admin-only">
     <input type="file" id="excelInput" accept=".xlsx,.xls">
     <button id="btnImportar" onclick="importarExcel()">
@@ -154,6 +156,7 @@ table td button {
   </div>
 </div>
 
+<p role="status" id="estadoConsulta">Busca por número de control para consultar solo ese empleado. La búsqueda por nombre o área carga la lista completa una vez.</p>
 <div id="formUsuarios" class="admin-panel" style="display:none;">
   <h3>Administrar usuario</h3>
 
@@ -252,10 +255,6 @@ firebase.initializeApp({
 
 const db = firebase.firestore();
 
-db.enablePersistence().catch(error => {
-  console.log("Persistencia no disponible", error.code);
-});
-
 const usuariosRef = db.collection("usuarios");
 
 let usuariosCache = [];
@@ -287,27 +286,118 @@ const areaUsuario = document.getElementById("areaUsuario");
 
 /* ===== CARGAR USUARIOS ===== */
 
-if (usuario?.rol === "admin") {
-  usuariosRef.onSnapshot(snapshot => {
-    usuariosCache = snapshot.docs.map(doc => ({
-      ...doc.data(),
-      id: doc.id
-    }));
-
-    filtrarUsuarios();
-  }, error => {
-    console.error("Error al cargar usuarios:", error);
-    alert("No se pudieron cargar los usuarios. Revisa la conexión.");
+// Directorio bajo demanda. Nunca se descarga al abrir Puntos.
+let directorioCompleto = false, consultando = false, marcaBusqueda = 0, baseEdicion = null;
+const estado = texto => { document.getElementById('estadoConsulta').textContent = texto; };
+const adminPuntos = () => usuario?.rol === 'admin';
+const estadoError = e => /resource-exhausted|quota/i.test(String(e?.code)+' '+e?.message)
+  ? 'Firebase indicó que se alcanzó una cuota. Espera antes de volver a intentar.'
+  : (e?.message || 'No se completó la consulta.');
+const desdeDoc = d => ({...d.data(),id:d.id});
+const valorControl = u => normalizarCodigo(u.controlNormalizado || u.control);
+async function directorioServidor() {
+  const s = await usuariosRef.get({source:'server'});
+  return s.docs.map(desdeDoc);
+}
+async function consultarUsuariosIP(todo=false) {
+  if (!adminPuntos() || consultando || guardandoUsuario || importandoExcel) return;
+  const raw=document.getElementById('buscador').value.trim(), code=normalizarCodigo(raw);
+  if (!todo && !raw) { estado('Escribe un nombre o un número de control.'); return; }
+  const marca=++marcaBusqueda;
+  consultando=true;
+  try {
+    if (!todo && /^\d+$/.test(raw) && code) {
+      const s=await usuariosRef.where('controlNormalizado','==',code).limit(3).get({source:'server'});
+      if(marca!==marcaBusqueda)return;
+      usuariosCache=s.docs.map(desdeDoc);directorioCompleto=false;
+      pintarTabla(usuariosCache);
+      estado(usuariosCache.length ? 'Resultado por control, confirmado por el servidor.' :
+        'Sin coincidencia por control normalizado. Usa «Cargar lista completa» para buscar registros antiguos.');
+    } else {
+      if(todo || !directorioCompleto) {
+        const rows=await directorioServidor();
+        if(marca!==marcaBusqueda)return;
+        usuariosCache=rows;directorioCompleto=true;
+      }
+      if(todo)document.getElementById('buscador').value='';
+      filtrarUsuarios();estado('Lista en memoria. Para obtener los últimos cambios, usa «Cargar lista completa».');
+    }
+  } catch(e) { estado(estadoError(e)); }
+  finally {consultando=false;}
+}
+function cambioDeBusqueda() {
+  marcaBusqueda++;filtrarUsuarios();
+  if (!directorioCompleto) estado('Pulsa Buscar o Enter. Por número se consulta un solo control; por nombre o área se usa la lista completa.');
+}
+function reflejarUsuario(id, patch) {
+  const i=usuariosCache.findIndex(u=>u.id===id);
+  if(patch===null){if(i>=0)usuariosCache.splice(i,1);}
+  else if(i>=0)usuariosCache[i]={...usuariosCache[i],...patch,id};
+  else if(directorioCompleto)usuariosCache.push({...patch,id});
+  filtrarUsuarios();
+}
+const igualCampo=(k,a,b)=>a===b || (['nombre','area','comentariosPuntos','comentarios'].includes(k) && (a??'')===(b??''));
+function diferencias(base,datos) {
+  return Object.fromEntries(Object.entries(datos).filter(([k,v])=>!igualCampo(k,base?.[k],v)));
+}
+function indexarControles(rows){
+  const porCodigo=new Map(),porId=new Map();
+  for(const u of rows){
+    porId.set(u.id,u);
+    const c=valorControl(u);if(c)porCodigo.set(c,[...(porCodigo.get(c)||[]),u]);
+  }
+  return {porCodigo,porId};
+}
+function planPuntos(registros,actuales) {
+  const {porCodigo,porId}=indexarControles(actuales),vistos=new Set(),cambios=[];
+  for(const r of registros){
+    const codigo=r.data.controlNormalizado;
+    if(vistos.has(codigo))throw new Error('Control repetido en Excel: '+r.data.control);
+    vistos.add(codigo);
+    const matches=porCodigo.get(codigo)||[],exacto=porId.get(r.id);
+    if(matches.length>1 || (exacto && exacto.id!==matches[0]?.id && (valorControl(exacto) || matches.length)))
+      throw new Error('Control ambiguo: '+r.data.control+'. Revisa los registros antes de importar.');
+    const base=matches[0]||exacto||null,datos={...r.data};
+    // Excel puede quitar ceros iniciales: conserva el valor original del control.
+    if(base && normalizarCodigo(base.control)===codigo)datos.control=base.control;
+    const patch=diferencias(base,datos);
+    if(!base || Object.keys(patch).length)cambios.push({id:base?.id||r.id,base,patch});
+  }
+  if(new Set(cambios.map(c=>c.id)).size!==cambios.length)throw new Error('Dos filas apuntan al mismo empleado.');
+  return cambios;
+}
+async function aplicarPuntos(lote){
+  return db.runTransaction(async tx=>{
+    const refs=lote.map(c=>usuariosRef.doc(c.id));
+    const snaps=await Promise.all(refs.map(ref=>tx.get(ref)));
+    let escritos=0;
+    lote.forEach(({id,base,patch},i)=>{
+      const s=snaps[i],actual=s.exists?s.data():null;
+      if(Boolean(base)!==s.exists || (base && valorControl(actual)!==valorControl(base)))
+        throw new Error('El empleado '+id+' cambió. Vuelve a consultar antes de guardar.');
+      const pendiente=diferencias(actual,patch);
+      if(base && Object.keys(pendiente).some(k=>!igualCampo(k,actual[k],base[k])))
+        throw new Error('Cambió un dato del empleado '+id+' después de la revisión. No se sobrescribió.');
+      if(!base || Object.keys(pendiente).length){tx.set(refs[i],pendiente,{merge:true});escritos++;}
+    });
+    return escritos;
   });
 }
-
-function renderUsuariosOrdenados(snapshot) {
-  usuariosCache = snapshot.docs.map(doc => ({
-    ...doc.data(),
-    id: doc.id
-  }));
-
-  filtrarUsuarios();
+// Con pocos controles, evita leer miles de documentos para comparar unas filas.
+// Si falta un control indexado, la lista completa permite resolver registros antiguos.
+async function consultarParaImportar(registros){
+  if(registros.length>20)return {rows:await directorioServidor(),completo:true};
+  const actuales=new Map();
+  for(const {id,data} of registros){
+    const s=await usuariosRef.where('controlNormalizado','==',data.controlNormalizado).limit(2).get({source:'server'});
+    if(!s.size)return {rows:await directorioServidor(),completo:true};
+    s.docs.forEach(d=>actuales.set(d.id,desdeDoc(d)));
+    if(!actuales.has(id)){
+      const exacto=await usuariosRef.doc(id).get({source:'server'});
+      if(exacto.exists)actuales.set(id,desdeDoc(exacto));
+    }
+  }
+  return {rows:[...actuales.values()],completo:false};
 }
 
 /* ===== TABLA ===== */
@@ -359,7 +449,7 @@ function pintarTabla(lista) {
 
 async function guardarUsuario() {
   if (usuario?.rol !== "admin") return;
-  if (guardandoUsuario || importandoExcel) return;
+  if (guardandoUsuario || importandoExcel || consultando) return;
 
   const control = controlUsuario.value.trim();
   const controlNormalizado = normalizarCodigo(control);
@@ -397,7 +487,17 @@ async function guardarUsuario() {
   boton.textContent = "Guardando...";
 
   try {
-    await usuariosRef.doc(idFinal).set(data, { merge: true });
+    let base=baseEdicion;
+    if(!base || valorControl(base)!==controlNormalizado) {
+      // Evita asignar un control ya usado, incluso en documentos con ID antiguo.
+      const s=await usuariosRef.where('controlNormalizado','==',controlNormalizado).limit(2).get({source:'server'});
+      const coincide=s.docs.some(d=>d.id!==userId.value) || (!s.size && (await directorioServidor()).some(u=>u.id!==userId.value && valorControl(u)===controlNormalizado));
+      if(coincide)throw new Error('Ya existe ese número. Busca y edita al empleado existente.');
+    }
+    const patch=diferencias(base,data);
+    if(base && !Object.keys(patch).length){estado('No hay cambios por guardar.');return;}
+    await aplicarPuntos([{id:idFinal,base,patch}]);
+    reflejarUsuario(idFinal,patch);
 
     cancelarUsuario();
     alert("✅ Usuario guardado correctamente.");
@@ -405,7 +505,7 @@ async function guardarUsuario() {
     console.error("Error al guardar usuario:", error);
     alert(
       "No se pudo confirmar el guardado. " +
-      "Revisa la conexión y el mensaje de Firebase en la consola."
+      estadoError(error)
     );
   } finally {
     guardandoUsuario = false;
@@ -418,11 +518,12 @@ async function guardarUsuario() {
 /* ===== EDITAR ===== */
 
 function editarUsuario(id) {
-  if (guardandoUsuario || importandoExcel) return;
+  if (guardandoUsuario || importandoExcel || consultando) return;
 
   const u = usuariosCache.find(user => user.id === id);
   if (!u) return;
 
+  baseEdicion={...u};
   userId.value = id;
   controlUsuario.value = u.control ?? "";
   nombreUsuario.value = u.nombre ?? "";
@@ -436,12 +537,13 @@ function editarUsuario(id) {
 
 async function eliminarUsuario(id) {
   if (usuario?.rol !== "admin") return;
-  if (guardandoUsuario || importandoExcel) return;
+  if (guardandoUsuario || importandoExcel || consultando) return;
 
   if (!confirm("¿Eliminar usuario?")) return;
 
   try {
     await usuariosRef.doc(id).delete();
+    reflejarUsuario(id,null);if(userId.value===id)cancelarUsuario();
   } catch (error) {
     console.error("Error al eliminar usuario:", error);
     alert("No se pudo confirmar la eliminación del usuario.");
@@ -451,6 +553,7 @@ async function eliminarUsuario(id) {
 /* ===== LIMPIAR FORMULARIO ===== */
 
 function cancelarUsuario() {
+  baseEdicion=null;
   userId.value = "";
   controlUsuario.value = "";
   nombreUsuario.value = "";
@@ -464,7 +567,7 @@ function cancelarUsuario() {
 
 async function importarExcel() {
   if (usuario?.rol !== "admin") return;
-  if (importandoExcel || guardandoUsuario) return;
+  if (importandoExcel || guardandoUsuario || consultando) return;
 
   const file = document.getElementById("excelInput").files[0];
 
@@ -590,21 +693,24 @@ async function importarExcel() {
       return;
     }
 
-    // Mantiene el número de control como ID, como el código original.
-    for (const registro of registros) {
-      await usuariosRef
-        .doc(registro.id)
-        .set(registro.data, { merge: true });
-
-      importados++;
-      boton.textContent =
-        "Importando " + importados + "/" + registros.length;
+    const entrada=await consultarParaImportar(registros);
+    const cambios=planPuntos(registros,entrada.rows);
+    if(entrada.completo){usuariosCache=entrada.rows;directorioCompleto=true;}
+    else {for(const u of entrada.rows){const i=usuariosCache.findIndex(v=>v.id===u.id);if(i>=0)usuariosCache[i]=u;else usuariosCache.push(u);}}
+    filtrarUsuarios();
+    const iguales=registros.length-cambios.length;
+    if(!cambios.length){estado('Excel revisado: '+iguales+' filas sin cambios. No se realizó ninguna escritura.');return;}
+    if(!confirm('Se guardarán hasta '+cambios.length+' empleados; '+iguales+' filas ya coinciden. ¿Continuar?'))return;
+    for(let i=0;i<cambios.length;i+=40){
+      const lote=cambios.slice(i,i+40);
+      importados+=await aplicarPuntos(lote);
+      for(const c of lote){
+        const u=usuariosCache.find(x=>x.id===c.id);
+        if(u)Object.assign(u,c.patch);else usuariosCache.push({...c.patch,id:c.id});
+      }
+      boton.textContent='Procesando '+Math.min(i+40,cambios.length)+'/'+cambios.length;
     }
-
-    alert(
-      "✅ Excel importado correctamente.\n" +
-      "Registros guardados: " + importados
-    );
+    estado('Importación completa: '+importados+' empleados guardados y '+(registros.length-importados)+' sin cambios.');
   } catch (error) {
     console.error("Error al importar Excel:", error);
 
@@ -614,6 +720,7 @@ async function importarExcel() {
       error.message
     );
   } finally {
+    filtrarUsuarios();
     importandoExcel = false;
     boton.disabled = false;
     boton.textContent = "📥Importar";
@@ -622,13 +729,16 @@ async function importarExcel() {
 
 /* ===== EXPORTAR EXCEL ===== */
 
-function exportarExcel() {
+async function exportarExcel() {
+  if(!adminPuntos() || guardandoUsuario || importandoExcel || consultando)return;
+  consultando=true;
   const btn = document.getElementById("btnExportar");
   btn.disabled = true;
   btn.innerText = "Exportando...";
 
   try {
-    const data = usuariosCache.map(u => ({
+    const todos=await directorioServidor();
+    const data = todos.map(u => ({
       control: u.control ?? "",
       nombre: u.nombre ?? "",
       area: u.area ?? "",
@@ -651,6 +761,7 @@ function exportarExcel() {
     console.error("Error al exportar:", error);
     alert("No se pudo exportar el archivo.");
   } finally {
+    consultando=false;
     btn.disabled = false;
     btn.innerText = "📤Exportar";
   }
@@ -665,6 +776,7 @@ function filtrarUsuarios() {
     .toLowerCase();
 
   const filtrados = usuariosCache.filter(u =>
+    (/^\d+$/.test(texto.trim()) && valorControl(u)===normalizarCodigo(texto)) ||
     String(u.control ?? "").toLowerCase().includes(texto) ||
     String(u.nombre ?? "").toLowerCase().includes(texto) ||
     String(u.area ?? "").toLowerCase().includes(texto)
