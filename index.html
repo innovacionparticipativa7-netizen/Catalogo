@@ -516,7 +516,7 @@ body {
 <div id="totalPorCobrar" class="admin-only" style="background:white;padding:14px 16px;border-radius:14px;box-shadow:0 6px 20px rgba(0,0,0,0.08);margin-bottom:20px;font-weight:700;">
   📌 Puntos por cobrar : <span id="totalPuntosColaboradores">Sin consultar</span> IP
   <button id="consultarPuntos" onclick="actualizarTotalColaboradores()">Consultar puntos</button>
-  <small id="fechaPuntos" style="display:block;font-weight:400;margin-top:8px">Consulta manual: lee los usuarios una vez para sumar sus puntos.</small>
+  <small id="fechaPuntos" style="display:block;font-weight:400;margin-top:8px">Consulta manual del saldo total. El resultado se reutiliza durante cinco minutos.</small>
 </div>
 
 
@@ -745,18 +745,26 @@ function mensajeConsulta(error) {
     ? 'La cuota de Firebase está agotada. Esta consulta no se completó.'
     : 'No se pudo consultar. Revisa la conexión o los permisos: '+error.message;
 }
+let ultimaSumaIP=null;
 async function actualizarTotalColaboradores() {
   if(!esAdmin || consultandoPuntos)return;
   consultandoPuntos=true;
   const boton=document.getElementById('consultarPuntos'),estado=document.getElementById('fechaPuntos');
   boton.disabled=true;estado.textContent='Consultando puntos…';
   try {
-    const snapshot=await consultarColeccionIP('usuarios');
-    usuariosCache=snapshot.docs.map(doc=>({...doc.data(),id:doc.id}));
-    usuariosCargados=true;
-    const total=usuariosCache.reduce((n,u)=>n+(Number(u.puntosActuales)||0),0);
-    document.getElementById('totalPuntosColaboradores').textContent=total.toLocaleString();
-    estado.textContent='Última consulta: '+new Date(consultasIP.get('usuarios').at).toLocaleString()+'. Se reutiliza esta consulta durante 5 minutos.';
+    if(!ultimaSumaIP || Date.now()-ultimaSumaIP.at>=TTL_CONSULTAS_IP){
+      const {sdk,db:base}=await cargarConteo();
+      const usuarios=sdk.collection(base,'usuarios');
+      // sum() ignora texto. Incluir saldos antiguos guardados como cadenas numéricas.
+      const [s,textos]=await Promise.all([
+        sdk.getAggregateFromServer(usuarios,{total:sdk.sum('puntosActuales')}),
+        sdk.getDocsFromServer(sdk.query(usuarios,sdk.where('puntosActuales','>=',''),sdk.where('puntosActuales','<','\uf8ff')))
+      ]);
+      const total=textos.docs.reduce((n,d)=>n+(Number(d.data().puntosActuales)||0),s.data().total);
+      ultimaSumaIP={at:Date.now(),total};
+    }
+    document.getElementById('totalPuntosColaboradores').textContent=ultimaSumaIP.total.toLocaleString();
+    estado.textContent='Última consulta: '+new Date(ultimaSumaIP.at).toLocaleString()+'. Se reutiliza durante 5 minutos.';
   } catch(error) {
     usuariosCargados=false;console.error(error);
     estado.textContent=mensajeConsulta(error)+' El valor anterior, si existe, no se actualizó.';
@@ -771,8 +779,8 @@ function normalizarCodigo(valor) {
 let moduloConteo=null;
 async function cargarConteo() {
   if(!moduloConteo)moduloConteo=Promise.all([
-    import('https://www.gstatic.com/firebasejs/9.23.0/firebase-app.js'),
-    import('https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore.js')
+    import('https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'),
+    import('https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js')
   ]).then(([appSDK,storeSDK])=>{
     const nombre='ip-conteos';
     const app=appSDK.getApps().find(a=>a.name===nombre)||appSDK.initializeApp(firebase.app().options,nombre);
